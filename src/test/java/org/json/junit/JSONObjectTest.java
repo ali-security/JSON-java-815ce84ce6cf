@@ -28,6 +28,7 @@ import java.util.regex.Pattern;
 import org.json.CDL;
 import org.json.JSONArray;
 import org.json.JSONException;
+import org.json.JSONML;
 import org.json.JSONObject;
 import org.json.JSONPointerException;
 import org.json.JSONString;
@@ -1452,6 +1453,126 @@ public class JSONObjectTest {
         )));
         Util.checkJSONArrayMaps(jsonArray0, jsonObject0.getMapType());
         Util.checkJSONArrayMaps(jsonArray1, jsonObject0.getMapType());
+    }
+
+    /**
+     * Verifies that getBigInteger / optBigInteger do not attempt to materialise a
+     * BigInteger whose decimal representation would exceed the default max number
+     * length (1000 digits). A short exponent-notation literal such as 1e100000000
+     * is stored compactly as a BigDecimal at parse time but would otherwise expand
+     * to ~100 000 000 digits in BigDecimal.toBigInteger(), stalling the thread / OOM
+     * (CVE-2026-59171).
+     */
+    @Test(timeout = 5000)
+    public void getBigIntegerHugeExponentReturnsDefault() {
+        // BigDecimal path: value arrives via the parser as a BigDecimal
+        JSONObject jo = new JSONObject("{\"x\":1e100000000}");
+        assertTrue("huge-exponent literal parses to BigDecimal", jo.get("x") instanceof BigDecimal);
+        assertNull("optBigInteger returns default for huge exponent", jo.optBigInteger("x", null));
+        try {
+            jo.getBigInteger("x");
+            fail("getBigInteger should throw for huge exponent");
+        } catch (JSONException expected) {
+            // expected: integer part exceeds the default max number length
+        }
+
+        // String path: value put() as a String, exercised via objectToBigInteger's
+        // isDecimalNotation branch
+        JSONObject jo2 = new JSONObject();
+        jo2.put("x", "1e100000000");
+        assertNull("optBigInteger returns default for huge-exponent string", jo2.optBigInteger("x", null));
+        try {
+            jo2.getBigInteger("x");
+            fail("getBigInteger should throw for huge-exponent string");
+        } catch (JSONException expected) {
+            // expected: integer part exceeds the default max number length
+        }
+
+        // JSONArray accessors delegate to the same helper
+        JSONArray ja = new JSONArray("[1e100000000]");
+        assertTrue("optBigInteger returns default for huge exponent (array)",
+                BigInteger.ONE.equals(ja.optBigInteger(0, BigInteger.ONE)));
+        try {
+            ja.getBigInteger(0);
+            fail("getBigInteger should throw for huge exponent (array)");
+        } catch (JSONException expected) {
+            // expected: integer part exceeds the default max number length
+        }
+        JSONArray ja2 = new JSONArray();
+        ja2.put("1e100000000");
+        assertNull("optBigInteger returns default for huge-exponent string (array)",
+                ja2.optBigInteger(0, null));
+
+        // Boundary: a value at the limit still converts correctly
+        JSONObject jo3 = new JSONObject("{\"x\":1e999}");
+        assertEquals("1e999 still converts", 0,
+                jo3.getBigInteger("x").compareTo(BigInteger.TEN.pow(999)));
+    }
+
+    /**
+     * Verifies that the default max number length is honoured by the
+     * getBigInteger / optBigInteger methods on JSONObject and JSONArray.
+     */
+    @Test(timeout = 5000)
+    public void getBigIntegerHonorsMaxNumberLength() {
+        JSONObject jo = new JSONObject("{\"a\":1e1500,\"b\":1e2500,\"c\":1e1000}");
+
+        // default max number length is 1000 digits: all of these are rejected
+        assertNull("1e1500 rejected under default", jo.optBigInteger("a", null));
+        assertNull("1e2500 rejected under default", jo.optBigInteger("b", null));
+        assertNull("1e1000 (1001 digits) rejected under default", jo.optBigInteger("c", null));
+        try {
+            jo.getBigInteger("b");
+            fail("getBigInteger should throw for 1e2500");
+        } catch (JSONException expected) {
+            // expected: integer part exceeds the default max number length
+        }
+
+        // small values still convert
+        JSONObject small = new JSONObject("{\"x\":1234,\"y\":1234.5678e-2,\"z\":0e5000}");
+        assertEquals("small value accepted",
+                BigInteger.valueOf(1234), small.getBigInteger("x"));
+        assertEquals("small decimal value truncated",
+                BigInteger.valueOf(12), small.getBigInteger("y"));
+        assertEquals("zero with a large exponent is still zero",
+                BigInteger.ZERO, small.getBigInteger("z"));
+
+        // JSONArray methods follow the same rules
+        JSONArray ja = new JSONArray("[1e1500, 1e999]");
+        assertNull("array: 1e1500 rejected under default", ja.optBigInteger(0, null));
+        assertEquals("array: 1e999 accepted under default", 0,
+                ja.getBigInteger(1).compareTo(BigInteger.TEN.pow(999)));
+    }
+
+    /**
+     * Verifies that getBigInteger / optBigInteger do not compute a huge power of
+     * ten for short literals with a huge negative exponent such as 1e-100000000.
+     * BigDecimal.toBigInteger() would compute 10^100000000 before truncating the
+     * value to zero (CVE-2026-59171).
+     */
+    @Test(timeout = 5000)
+    public void getBigIntegerHugeNegativeExponentReturnsZero() {
+        // BigDecimal path: value arrives via the parser as a BigDecimal
+        JSONObject jo = new JSONObject("{\"x\":1.5e-100000000,\"y\":-1e-100000000}");
+        assertTrue("huge negative exponent literal parses to BigDecimal",
+                jo.get("x") instanceof BigDecimal);
+        assertEquals("getBigInteger truncates to zero",
+                BigInteger.ZERO, jo.getBigInteger("x"));
+        assertEquals("optBigInteger truncates to zero",
+                BigInteger.ZERO, jo.optBigInteger("y", BigInteger.ONE));
+
+        // String path: value put() as a String
+        JSONObject jo2 = new JSONObject();
+        jo2.put("x", "1e-100000000");
+        assertEquals("optBigInteger truncates string to zero",
+                BigInteger.ZERO, jo2.optBigInteger("x", BigInteger.ONE));
+
+        // JSONArray accessors delegate to the same helper
+        JSONArray ja = new JSONArray("[1e-100000000]");
+        assertEquals("array: getBigInteger truncates to zero",
+                BigInteger.ZERO, ja.getBigInteger(0));
+        assertEquals("array: optBigInteger truncates to zero",
+                BigInteger.ZERO, ja.optBigInteger(0, BigInteger.ONE));
     }
 
     /**
@@ -3616,5 +3737,372 @@ public class JSONObjectTest {
                 })
                 .put("b", 2);
         assertFalse(jo1.similar(jo3));
+    }
+
+    @Test
+    public void testMaxNumberLength() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 100; ++i) {
+            sb.append("9999999999");
+        }
+
+        // JSONObject with number just under the max length limit
+        checkJSONObjectMaxLen(sb.toString(), true);
+
+        // JSONArray with number just under the max length limit
+        checkJSONArrayMaxLen(sb.toString(), true);
+
+        // JSONObject with number just over the max length limit
+        checkJSONObjectMaxLen(sb + "9", false);
+
+        // JSONArray with number just over the max length limit
+        checkJSONArrayMaxLen(sb + "9", false);
+    }
+
+    /**
+     * Convenience method to check JSONObject for a long number
+     * @param s string containing the number digits to check
+     * @param isValid true if number is valid, otherwise false
+     */
+    private static void checkJSONObjectMaxLen(String s, boolean isValid) {
+        String str = "{ \"a\": " + s + "}";
+        JSONObject jsonObject = new JSONObject(str);
+        Object obj = jsonObject.get("a");
+        if (isValid) {
+            assertTrue(obj instanceof Number);
+        } else {
+            assertTrue(obj instanceof String);
+        }
+    }
+
+    /**
+     * Convenience method to check JSONArray for a long number
+     * @param s string containing the number digits to check
+     * @param isValid true if number is valid, otherwise false
+     */
+    private static void checkJSONArrayMaxLen(String s, boolean isValid) {
+        String str = "[" + s + "]";
+        JSONArray jsonArray = new JSONArray(str);
+        Object obj = jsonArray.get(0);
+        if (isValid) {
+            assertTrue(obj instanceof Number);
+        } else {
+            assertTrue(obj instanceof String);
+        }
+    }
+
+    /**
+     * Test max number length for negative integer strings via stringToValue.
+     */
+    @Test
+    public void testMaxNumberLengthNegativeInteger() {
+        // Build a negative number string of exactly 1000 chars: "-" + 999 digits
+        StringBuilder sb = new StringBuilder("-");
+        for (int i = 0; i < 999; ++i) {
+            sb.append("1");
+        }
+        assertEquals(1000, sb.length());
+
+        // at max length: parsed as number
+        checkJSONObjectMaxLen(sb.toString(), true);
+
+        // over max length: returned as string
+        sb.append("1");
+        assertEquals(1001, sb.length());
+        checkJSONObjectMaxLen(sb.toString(), false);
+    }
+
+    /**
+     * Test max number length for decimal notation strings via stringToValue.
+     */
+    @Test
+    public void testMaxNumberLengthDecimal() {
+        // Build a decimal number string of exactly 1000 chars: 499 digits + "." + 500
+        // digits
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 499; ++i) {
+            sb.append("1");
+        }
+        sb.append(".");
+        for (int i = 0; i < 500; ++i) {
+            sb.append("2");
+        }
+        assertEquals(1000, sb.length());
+
+        // at max length: parsed as number (BigDecimal)
+        checkJSONObjectMaxLen(sb.toString(), true);
+
+        // over max length: returned as string
+        sb.append("3");
+        assertEquals(1001, sb.length());
+        checkJSONObjectMaxLen(sb.toString(), false);
+    }
+
+    /**
+     * Test max number length with scientific notation via stringToValue.
+     */
+    @Test
+    public void testMaxNumberLengthScientificNotation() {
+        // Build a scientific notation string of exactly 1000 chars
+        StringBuilder sb = new StringBuilder("1.");
+        for (int i = 0; i < 994; ++i) {
+            sb.append("0");
+        }
+        sb.append("e100");
+        assertEquals(1000, sb.length());
+
+        // at max length: parsed as number
+        checkJSONObjectMaxLen(sb.toString(), true);
+
+        // over max length: returned as string
+        sb = new StringBuilder("1.");
+        for (int i = 0; i < 995; ++i) {
+            sb.append("0");
+        }
+        sb.append("e100");
+        assertEquals(1001, sb.length());
+        checkJSONObjectMaxLen(sb.toString(), false);
+    }
+
+    /**
+     * Test that optBigDecimal handles various numeric types correctly.
+     */
+    @Test
+    public void testOptBigDecimalVariousTypes() {
+        BigDecimal defaultVal = BigDecimal.valueOf(-1);
+        final JSONObject jo = new JSONObject();
+
+        // BigDecimal passthrough
+        jo.put("bd", new BigDecimal("123.456"));
+        assertEquals(new BigDecimal("123.456"), jo.optBigDecimal("bd", defaultVal));
+
+        // BigInteger conversion
+        jo.put("bi", new BigInteger("999"));
+        assertEquals(new BigDecimal(new BigInteger("999")), jo.optBigDecimal("bi", defaultVal));
+
+        // Double conversion
+        jo.put("d", 3.14);
+        BigDecimal bdResult = jo.optBigDecimal("d", defaultVal);
+        assertNotEquals(defaultVal, bdResult);
+
+        // Float conversion (via JSONObject, floats are stored as doubles)
+        jo.put("f", 2.5f);
+        BigDecimal fResult = jo.optBigDecimal("f", defaultVal);
+        assertNotEquals(defaultVal, fResult);
+
+        // Long conversion
+        jo.put("l", 123456789L);
+        assertEquals(new BigDecimal(123456789L), jo.optBigDecimal("l", defaultVal));
+
+        // Integer conversion
+        jo.put("i", 42);
+        assertEquals(new BigDecimal(42), jo.optBigDecimal("i", defaultVal));
+
+        // JSONObject.NULL returns default
+        jo.put("null", JSONObject.NULL);
+        assertEquals(defaultVal, jo.optBigDecimal("null", defaultVal));
+
+        // Missing key returns default
+        assertEquals(defaultVal, jo.optBigDecimal("missing", defaultVal));
+
+        // Non-numeric string returns default
+        jo.put("str", "not a number");
+        assertEquals(defaultVal, jo.optBigDecimal("str", defaultVal));
+
+        // Verify that non-finite doubles are rejected by put()
+        assertPutThrows(jo, "nan", Double.NaN);
+        assertPutThrows(jo, "inf", Double.POSITIVE_INFINITY);
+        assertPutThrows(jo, "ninf", Double.NEGATIVE_INFINITY);
+    }
+
+    /**
+     * Test that optBigInteger handles various numeric types and decimal notation.
+     */
+    @Test
+    public void testOptBigIntegerVariousTypes() {
+        BigInteger defaultVal = BigInteger.valueOf(-1);
+        final JSONObject jo = new JSONObject();
+
+        // BigInteger passthrough
+        jo.put("bi", new BigInteger("999"));
+        assertEquals(new BigInteger("999"), jo.optBigInteger("bi", defaultVal));
+
+        // BigDecimal conversion (truncates)
+        jo.put("bd", new BigDecimal("123.999"));
+        assertEquals(new BigInteger("123"), jo.optBigInteger("bd", defaultVal));
+
+        // Double conversion
+        jo.put("d", 3.14);
+        BigInteger dResult = jo.optBigInteger("d", defaultVal);
+        assertNotEquals(defaultVal, dResult);
+
+        // Long conversion
+        jo.put("l", 123456789L);
+        assertEquals(BigInteger.valueOf(123456789L), jo.optBigInteger("l", defaultVal));
+
+        // Integer conversion
+        jo.put("i", 42);
+        assertEquals(BigInteger.valueOf(42), jo.optBigInteger("i", defaultVal));
+
+        // JSONObject.NULL returns default
+        jo.put("null", JSONObject.NULL);
+        assertEquals(defaultVal, jo.optBigInteger("null", defaultVal));
+
+        // Missing key returns default
+        assertEquals(defaultVal, jo.optBigInteger("missing", defaultVal));
+
+        // Non-numeric string returns default
+        jo.put("str", "not a number");
+        assertEquals(defaultVal, jo.optBigInteger("str", defaultVal));
+
+        // Verify that non-finite doubles are rejected by put()
+        assertPutThrows(jo, "nan", Double.NaN);
+        assertPutThrows(jo, "inf", Double.POSITIVE_INFINITY);
+
+        // Decimal notation string: goes through BigDecimal->BigInteger path in
+        // objectToBigInteger
+        jo.put("decstr", "123.456");
+        assertEquals(new BigInteger("123"), jo.optBigInteger("decstr", defaultVal));
+    }
+
+    /**
+     * Asserts that putting the given double value throws a JSONException.
+     */
+    private static void assertPutThrows(JSONObject jo, String key, double value) {
+        try {
+            jo.put(key, value);
+            fail("Expected JSONException for " + key);
+        } catch (JSONException expected) {
+            // expected: JSON does not allow non-finite numbers
+        }
+    }
+
+    /**
+     * Test max number length for XML parsing via XML.toJSONObject.
+     */
+    @Test
+    public void testMaxNumberLengthXML() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 100; ++i) {
+            sb.append("9999999999");
+        }
+
+        // at max length: parsed as number
+        String xml1 = "<a>" + sb + "</a>";
+        JSONObject jo1 = XML.toJSONObject(xml1);
+        Object val1 = jo1.get("a");
+        assertTrue("Expected Number but got " + val1.getClass(), val1 instanceof Number);
+
+        // over max length: returned as string
+        sb.append("9");
+        String xml2 = "<a>" + sb + "</a>";
+        JSONObject jo2 = XML.toJSONObject(xml2);
+        Object val2 = jo2.get("a");
+        assertTrue("Expected String but got " + val2.getClass(), val2 instanceof String);
+    }
+
+    /**
+     * Exploit-style check for the unbounded numeric literal DoS (CVE-2026-59171):
+     * a numeric literal of 1,000,000 digits used to be handed to new BigInteger(),
+     * which takes many seconds. It must be kept as a string instead, on every
+     * parsing entry point.
+     */
+    @Test(timeout = 10000)
+    public void testHugeNumberLiteralIsNotConverted() {
+        StringBuilder sb = new StringBuilder(1000000);
+        for (int i = 0; i < 100000; ++i) {
+            sb.append("9999999999");
+        }
+        final String digits = sb.toString();
+
+        // JSONObject value
+        Object val = new JSONObject("{\"a\":" + digits + "}").get("a");
+        assertTrue("JSONObject: expected String but got " + val.getClass(), val instanceof String);
+        assertEquals(digits, val);
+
+        // JSONObject unquoted key
+        JSONObject keyObject = new JSONObject("{" + digits + ":1}");
+        assertTrue("JSONObject: unquoted numeric key kept", keyObject.has(digits));
+
+        // JSONArray value, including negative and decimal forms
+        JSONArray ja = new JSONArray("[" + digits + ",-" + digits + ",1." + digits + "]");
+        for (int i = 0; i < ja.length(); ++i) {
+            assertTrue("JSONArray: expected String at " + i + " but got " + ja.get(i).getClass(),
+                    ja.get(i) instanceof String);
+        }
+
+        // XML text content and attribute
+        JSONObject xmlObject = XML.toJSONObject("<a b=\"" + digits + "\">" + digits + "</a>");
+        Object xmlContent = xmlObject.getJSONObject("a").get("content");
+        assertTrue("XML: expected String but got " + xmlContent.getClass(), xmlContent instanceof String);
+        Object xmlAttribute = xmlObject.getJSONObject("a").get("b");
+        assertTrue("XML attribute: expected String but got " + xmlAttribute.getClass(),
+                xmlAttribute instanceof String);
+
+        // JSONML text content and attribute
+        JSONObject jsonmlObject = JSONML.toJSONObject("<a b=\"" + digits + "\">" + digits + "</a>");
+        Object jsonmlAttribute = jsonmlObject.get("b");
+        assertTrue("JSONML attribute: expected String but got " + jsonmlAttribute.getClass(),
+                jsonmlAttribute instanceof String);
+        Object jsonmlContent = jsonmlObject.getJSONArray("childNodes").get(0);
+        assertTrue("JSONML: expected String but got " + jsonmlContent.getClass(),
+                jsonmlContent instanceof String);
+
+        // stringToValue entry points
+        assertTrue(JSONObject.stringToValue(digits) instanceof String);
+        assertTrue(XML.stringToValue(digits) instanceof String);
+    }
+
+    /**
+     * Test stringToValue with small numbers, booleans, null, and non-numeric
+     * strings.
+     */
+    @Test
+    public void testStringToValueViaJSONObject() {
+        // Integer range number
+        JSONObject jo = new JSONObject("{\"a\": 42}");
+        Object val = jo.get("a");
+        assertTrue("Expected Integer", val instanceof Integer);
+        assertEquals(42, val);
+
+        // Long range number
+        jo = new JSONObject("{\"a\": 2147483648}");
+        val = jo.get("a");
+        assertTrue("Expected Long", val instanceof Long);
+        assertEquals(2147483648L, val);
+
+        // BigInteger range number
+        jo = new JSONObject("{\"a\": 9999999999999999999}");
+        val = jo.get("a");
+        assertTrue("Expected BigInteger", val instanceof BigInteger);
+
+        // Negative zero -> treated as decimal notation
+        jo = new JSONObject("{\"a\": -0}");
+        val = jo.get("a");
+        assertTrue("Expected Double for -0", val instanceof Double);
+        assertEquals(-0.0, (Double) val, 0.0);
+
+        // Decimal number
+        jo = new JSONObject("{\"a\": 3.14}");
+        val = jo.get("a");
+        assertTrue("Expected BigDecimal", val instanceof BigDecimal);
+    }
+
+    /**
+     * Test stringToNumber rejects invalid number formats (octal-like).
+     */
+    @Test
+    public void testStringToNumberInvalidFormats() {
+        // Leading zero followed by digit -> treated as string (not octal)
+        JSONObject jo = new JSONObject("{\"a\": 01}");
+        // stringToNumber throws NumberFormatException for "01", so the value
+        // is stored as a string
+        Object val = jo.get("a");
+        assertTrue("01 should be stored as string, got " + val.getClass(), val instanceof String);
+
+        // Negative with leading zero -> "-01"
+        jo = new JSONObject("{\"a\": -01}");
+        val = jo.get("a");
+        assertTrue("-01 should be stored as string, got " + val.getClass(), val instanceof String);
     }
 }
